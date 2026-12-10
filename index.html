@@ -169,7 +169,7 @@ const CODECS = [
 ].filter(c => window.MediaRecorder && MediaRecorder.isTypeSupported(c[1]));
 $('#selCodec').innerHTML = CODECS.map((c, i) => `<option value="${i}">${c[0]}</option>`).join('') || '<option>Unsupported browser</option>';
 // prefer VP9 webm by default (most reliable); user can switch to MP4
-const vp9 = CODECS.findIndex(c => c[1].includes('vp9')); if (vp9 >= 0) $('#selCodec').value = vp9;
+const defC = CODECS.findIndex(c => c[1].includes('avc1')); const vp9 = CODECS.findIndex(c => c[1].includes('vp9')); if (defC >= 0) $('#selCodec').value = defC; else if (vp9 >= 0) $('#selCodec').value = vp9;
 
 /* ---------- state ---------- */
 let stream = null, micStream = null, camStream = null;
@@ -382,25 +382,33 @@ addEventListener('beforeunload', e => { if (library.length || rec) { e.preventDe
 function save(blob, name) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); }
 const loadScript = src => new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error('Failed to load ' + src)); document.head.appendChild(s); });
 let ff = null, ffLoading = null, ffQueue = Promise.resolve(), ffProgress = () => {};
+const CDNS = ['https://unpkg.com/', 'https://cdn.jsdelivr.net/npm/'];
+let ffLog = [];
 async function getFF() {
   if (ff) return ff;
   return ffLoading || (ffLoading = (async () => {
     toast('Loading converter (~30 MB, first time only)…', 0);
-    const U = 'https://unpkg.com/';
-    await loadScript(U + '@ffmpeg/ffmpeg@0.12.10/dist/umd/ffmpeg.js');
-    await loadScript(U + '@ffmpeg/util@0.12.1/dist/umd/index.js');
-    const { toBlobURL } = FFmpegUtil, f = new FFmpegWASM.FFmpeg();
-    f.on('progress', ({ progress }) => ffProgress(clamp(progress, 0, 1)));
-    await f.load({
-      classWorkerURL: await toBlobURL(U + '@ffmpeg/ffmpeg@0.12.10/dist/umd/814.ffmpeg.js', 'text/javascript'),
-      coreURL: await toBlobURL(U + '@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.js', 'text/javascript'),
-      wasmURL: await toBlobURL(U + '@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.wasm', 'application/wasm')
-    });
-    toast('Converter ready'); return ff = f;
+    let lastErr;
+    for (const U of CDNS) {
+      try {
+        if (!window.FFmpegWASM) await loadScript(U + '@ffmpeg/ffmpeg@0.12.10/dist/umd/ffmpeg.js');
+        if (!window.FFmpegUtil) await loadScript(U + '@ffmpeg/util@0.12.1/dist/umd/index.js');
+        const { toBlobURL } = FFmpegUtil, f = new FFmpegWASM.FFmpeg();
+        f.on('progress', ({ progress }) => ffProgress(clamp(progress, 0, 1)));
+        f.on('log', ({ message }) => { ffLog.push(message); if (ffLog.length > 40) ffLog.shift(); });
+        await f.load({
+          classWorkerURL: await toBlobURL(U + '@ffmpeg/ffmpeg@0.12.10/dist/umd/814.ffmpeg.js', 'text/javascript'),
+          coreURL: await toBlobURL(U + '@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.js', 'text/javascript'),
+          wasmURL: await toBlobURL(U + '@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.wasm', 'application/wasm')
+        });
+        toast('Converter ready'); return ff = f;
+      } catch (e) { lastErr = e; console.error('ffmpeg load failed from', U, e); }
+    }
+    throw new Error('Could not load converter: ' + ((lastErr && lastErr.message) || lastErr));
   })().catch(e => { ffLoading = null; throw e; }));
 }
 const FORMATS = {
-  video: [['orig', 'Original'], ['mp4', 'MP4'], ['webm', 'WebM'], ['mkv', 'MKV'], ['mov', 'MOV'], ['avi', 'AVI'], ['gif', 'GIF']],
+  video: [['orig', 'Original (as recorded)'], ['mp4', 'MP4'], ['webm', 'WebM'], ['mkv', 'MKV'], ['mov', 'MOV'], ['avi', 'AVI'], ['gif', 'GIF']],
   audio: [['wav', 'WAV'], ['mp3', 'MP3'], ['m4a', 'M4A (AAC)'], ['ogg', 'OGG (Opus)'], ['flac', 'FLAC'], ['aorig', 'Original audio']]
 };
 const H264 = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k'];
@@ -439,12 +447,12 @@ function download(it, id, btn) {
       if (id === 'wav') { setBusy('Encoding…'); try { save(await toWav(it.blob), it.name + '.wav'); setBusy(); return; } catch (e) { /* fall back to ffmpeg */ } }
       setBusy('Loading…'); const f = await getFF(), p = plan(it, id), inN = 'in.' + it.ext, outN = 'out.' + p.ext;
       ffProgress = v => setBusy(Math.round(v * 100) + '%');
-      setBusy('0%'); await f.writeFile(inN, new Uint8Array(await it.blob.arrayBuffer()));
+      ffLog = []; setBusy('0%'); await f.writeFile(inN, new Uint8Array(await it.blob.arrayBuffer()));
       const code = await f.exec(['-i', inN, ...p.args, '-y', outN]);
       if (code !== 0) throw new Error('ffmpeg exit ' + code);
       const data = await f.readFile(outN); await f.deleteFile(inN).catch(() => {}); await f.deleteFile(outN).catch(() => {});
       save(new Blob([data.buffer]), it.name + '.' + p.ext); setBusy(); toast('Downloaded ' + p.ext.toUpperCase());
-    } catch (e) { setBusy(); toast('Conversion failed: ' + e.message, 6000); }
+    } catch (e) { setBusy(); console.error('Conversion failed', e, ffLog); toast('Conversion failed: ' + (e.message || e) + (ffLog.length ? ' | ' + ffLog.slice(-2).join(' ') : ''), 12000); }
   });
 }
 function renderLibrary() {
